@@ -58,8 +58,8 @@ use crate::{
 	VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAImageFormat, VAProfile, VASurfaceAttribType,
 };
 use kodecs_h264::{
-	AspectRatio, Colour, Level, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeader,
-	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, VideoSignal, Vui,
+	AspectRatio, Colour, Level, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction,
+	SliceHeader, SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, Unit, VideoSignal, Vui,
 };
 
 mod h265;
@@ -100,6 +100,12 @@ pub const HRD_FRAMES: u32 = 6;
 pub const RATE_CONTROL_WINDOW_MS: u32 = 1_500;
 /// `max_frame_num` upper bound for the low-delay GOP; matches cros-codecs.
 const LIMIT: u32 = 2048;
+/// Longest H.264 slice header, in bytes with the NAL unit header: under 80 bits
+/// after it with the largest `idr_pic_id` radeonsi's VCE counts to, plus escapes.
+const SLICE_HEADER_LIMIT: usize = 13;
+/// Recodes of a picture with a broken slice header. The next `idr_pic_id` codes
+/// another header, so the first one should do.
+const HEADER_RETRIES: u32 = 2;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
 ///
@@ -287,6 +293,8 @@ pub struct Encoder {
 	rate_control: RateControl,
 	/// The frame rate the rate control is told. See [`Encoder::set_frame_rate`].
 	rate: u32,
+	/// Reads back the H.264 slice headers the driver writes.
+	headers: Parser,
 
 	// Drop order: encode resources before the display they belong to.
 	coded: EncCodedBuffer,
@@ -442,6 +450,7 @@ impl Encoder {
 			reference: None,
 			counter: 0,
 			idrs: 0,
+			headers: Parser::new(usize::MAX),
 			processor: None,
 			compute: Compute::open(display.node()),
 			compute_retry: Retry::default(),
@@ -614,7 +623,33 @@ impl Encoder {
 	}
 
 	/// Encodes the picture in `source`, which must be NV12 at the encoder's size.
+	/// Codes one picture. radeonsi's VCE writes a broken H.264 slice header when the
+	/// header needs an emulation prevention byte, and a hardware decoder paints the
+	/// top of that picture green, so such a picture is dropped and coded again as a
+	/// keyframe.
 	fn encode_surface<D: SurfaceMemoryDescriptor>(
+		&mut self,
+		source: &Surface<D>,
+		keyframe: bool,
+	) -> anyhow::Result<Vec<u8>> {
+		let mut keyframe = keyframe;
+		for _ in 0..=HEADER_RETRIES {
+			let bitstream = self.encode_picture(source, keyframe)?;
+			if !matches!(self.syntax, Syntax::H264 { .. }) || !slice_header_broken(&mut self.headers, &bitstream) {
+				return Ok(bitstream);
+			}
+			tracing::debug!("the driver broke a slice header; coding the picture again as a keyframe");
+			keyframe = true;
+		}
+		// Nothing may predict from a picture that never goes out.
+		self.counter = 0;
+		anyhow::bail!(
+			"the driver broke the slice header {} times in a row",
+			HEADER_RETRIES + 1
+		)
+	}
+
+	fn encode_picture<D: SurfaceMemoryDescriptor>(
 		&mut self,
 		source: &Surface<D>,
 		keyframe: bool,
@@ -734,6 +769,32 @@ fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyh
 	// it would freeze the stream without a word.
 	anyhow::ensure!(!out.is_empty(), "the driver coded nothing");
 	Ok(out)
+}
+
+/// Returns whether the driver broke the first H.264 slice header of `annexb`,
+/// seen as an emulation prevention byte inside it.
+///
+/// `headers` is the stream's parser, which keeps its parameter sets. The slice
+/// data escapes too, a still picture's right after the header, so the header's
+/// own length bounds the search. One that does not even parse is searched as far
+/// as the longest header goes.
+fn slice_header_broken(headers: &mut Parser, annexb: &[u8]) -> bool {
+	let mut rest = annexb;
+	while let Ok(Some(nal)) = kodecs_h264::split_annex_b(&mut rest, usize::MAX) {
+		match nal.first().map(|byte| byte & 0x1f) {
+			Some(7 | 8) => drop(headers.parse(nal)),
+			Some(1 | 5) => {
+				let bytes = match headers.parse(nal) {
+					Ok(Unit::Slice { header, .. }) => header.header_bit_size.div_ceil(8),
+					_ => SLICE_HEADER_LIMIT,
+				};
+				// The third byte of `00 00 03` has to come before the header ends.
+				return nal.windows(3).take(bytes.saturating_sub(2)).any(|w| w == [0, 0, 3]);
+			}
+			_ => {}
+		}
+	}
+	false
 }
 
 /// The frame sizes a driver encodes a codec at, as [`probe`] reports them.
@@ -1582,6 +1643,66 @@ mod tests {
 		for statuses in [[overflow, 0], [0, overflow | 1]] {
 			let segments = statuses.into_iter().zip([&[1u8][..], &[2u8][..]]);
 			concat_coded(segments).expect_err("an overflow is refused");
+		}
+	}
+
+	/// Only an escape inside the first slice's header marks a picture broken.
+	#[test]
+	fn an_escape_in_a_slice_header_is_told_from_one_in_its_data() {
+		// What radeonsi's VCE wrote, the escapes of its own SPS included.
+		let sets = [
+			0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x28, 0x92, 0x25, 0x00, 0xf0, 0x04, 0x4f, 0xcb, 0x80, 0xb5, 0x01, 0x01, 0x01,
+			0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x0f, 0x03, 0xc2, 0x21, 0x1a, 0x80, 0, 0, 0, 1, 0x68, 0xee,
+			0x38, 0x80,
+		];
+		let broken = |slice: &[u8]| {
+			let picture = [&sets[..], &[0, 0, 0, 1], slice].concat();
+			slice_header_broken(&mut Parser::new(usize::MAX), &picture)
+		};
+
+		// The 128th IDR, then the 127th, where `01 00 00 03 01 7f` belonged.
+		assert!(!broken(&[
+			0x65, 0x88, 0x80, 0x01, 0x02, 0x00, 0x01, 0x7f, 0xdf, 0xe8, 0x40, 0xb1
+		]));
+		assert!(broken(&[
+			0x65, 0x88, 0x80, 0x01, 0x00, 0x00, 0x03, 0x2f, 0xdf, 0xe8, 0x40, 0xb1
+		]));
+		// A 63rd IDR, which does not even parse.
+		assert!(broken(&[
+			0x65, 0x88, 0x80, 0x02, 0x00, 0x00, 0x03, 0x0a, 0x7f, 0xef, 0xcf, 0x39
+		]));
+		// A P picture of a still source: its data escapes a few bytes in, as it should.
+		let still = [
+			0x41, 0x9a, 0x04, 0x00, 0x84, 0x57, 0xca, 0xa0, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 1,
+		];
+		assert!(!broken(&still), "an escape in the slice data");
+		assert!(!slice_header_broken(&mut Parser::new(usize::MAX), &sets), "no slice");
+	}
+
+	/// Every keyframe of a long session decodes. radeonsi's VCE broke the slice header of the
+	/// 127th, and the hardware decoder painted the top of that picture green.
+	#[test]
+	#[ignore = "requires a VA-API render node"]
+	fn every_keyframe_of_a_long_session_decodes() {
+		let (width, height) = (1920, 1080);
+		let grey = vec![128u8; (width * height * 3 / 2) as usize];
+		for codec in CODECS {
+			let mut encoder = Encoder::new(Config {
+				codec,
+				..crate::testing::encode_config(width, height, 6_000_000, 1)
+			})
+			.expect("encoder");
+			let mut decoder = crate::decode::Decoder::new(crate::decode::Config {
+				codec,
+				device: Some(crate::testing::device()),
+			})
+			.expect("decoder");
+			for index in 1..=600u32 {
+				let unit = encoder.encode_nv12(&grey, true).expect("encode");
+				if let Err(err) = decoder.decode(&unit, u64::from(index)) {
+					panic!("{codec:?} keyframe {index}: {err:#}");
+				}
+			}
 		}
 	}
 

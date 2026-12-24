@@ -39,12 +39,12 @@ pub fn rendicoes(q: Qualidade, fonte: (u32, u32)) -> Vec<Rendicao> {
         let (largura, altura) = caber((largura, altura), fonte);
         Rendicao { nome, largura, altura, fps, kbps }
     };
-    // Comes out at 30 fps and 1500 kbps. Asking for 30 of a 60 fps source drops the frame that arrives microseconds
+    // Comes out at 30 fps and 2250 kbps. Asking for 30 of a 60 fps source drops the frame that arrives microseconds
     // early and takes the third, 20 to 30 fps at random; 40 takes every second one.
-    let menor = r("480p", 854, 480, 40, 2000);
+    let menor = r("480p", 854, 480, 40, 3000);
     match q {
-        Qualidade::Alta => vec![r("1080p", 1920, 1080, 60, 8000), r("720p", 1280, 720, 60, 4500), menor],
-        Qualidade::Media => vec![r("720p", 1280, 720, 60, 4500), menor],
+        Qualidade::Alta => vec![r("1080p", 1920, 1080, 60, 10000), r("720p", 1280, 720, 60, 6000), menor],
+        Qualidade::Media => vec![r("720p", 1280, 720, 60, 6000), menor],
     }
 }
 
@@ -289,12 +289,12 @@ mod tests {
 
     #[test]
     fn rendicoes_alta() {
-        assert_eq!(rendicoes(Qualidade::Alta, (1920, 1080)), vec![r("1080p", 1920, 1080, 60, 8000), r("720p", 1280, 720, 60, 4500), r("480p", 854, 480, 40, 2000)]);
+        assert_eq!(rendicoes(Qualidade::Alta, (1920, 1080)), vec![r("1080p", 1920, 1080, 60, 10000), r("720p", 1280, 720, 60, 6000), r("480p", 854, 480, 40, 3000)]);
     }
 
     #[test]
     fn rendicoes_media() {
-        assert_eq!(rendicoes(Qualidade::Media, (1920, 1080)), vec![r("720p", 1280, 720, 60, 4500), r("480p", 854, 480, 40, 2000)]);
+        assert_eq!(rendicoes(Qualidade::Media, (1920, 1080)), vec![r("720p", 1280, 720, 60, 6000), r("480p", 854, 480, 40, 3000)]);
     }
 
     /// name, width, height, fps of each rung for a source.

@@ -13,7 +13,7 @@ use crate::FrameRate;
 
 /// The span a source's frame rate is counted over.
 const RATE_WINDOW: Duration = Duration::from_millis(500);
-/// A longer gap is a break in the source, not a slow one: a still screen is repeated every 250 ms.
+/// A longer gap is a break in the source, not a slow one: a still screen is repeated every 50 ms.
 const RATE_BREAK: Duration = Duration::from_secs(1);
 /// Short gaps in a row that put the rate back up at once, and the fewest a rate is measured from: one alone is uneven
 /// pacing, or one late picture after a break.
@@ -157,8 +157,8 @@ mod tests {
 		assert_eq!((falling[0], falling[11]), (60, 30), "{falling:?}");
 		// Back up on the third short gap: from 20 to 60.
 		assert_eq!(run(&mut seen, &mut at, &[16_667; 4], 60), [30, 30, 60, 60]);
-		// A still screen repeats at 4 a second for 10 s, then moves.
-		assert_eq!(*run(&mut seen, &mut at, &[250_000; 40], 60).last().unwrap(), 30);
+		// A still screen repeats at 20 a second for 10 s: the floor, half of the declared rate. Then it moves.
+		assert_eq!(*run(&mut seen, &mut at, &[50_000; 200], 60).last().unwrap(), 30);
 		assert_eq!(run(&mut seen, &mut at, &[16_667; 4], 60), [30, 30, 60, 60]);
 		// Uneven pacing around 60 stays at 60.
 		let uneven = run(&mut seen, &mut at, &[8_000, 25_000].repeat(30), 60);

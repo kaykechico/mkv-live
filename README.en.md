@@ -36,8 +36,8 @@ The interface is in Portuguese.
 
 | Quality | Video | Upload per viewer |
 | --- | --- | --- |
-| Alta (high) | up to 1080p60 | 8 Mbit/s |
-| Média (medium) | up to 720p60 | 4.5 Mbit/s |
+| Alta (high) | up to 1080p60 | 10 Mbit/s |
+| Média (medium) | up to 720p60 | 6 Mbit/s |
 
 Video uses a direct connection between the two sides, so the network must allow P2P connections.
 

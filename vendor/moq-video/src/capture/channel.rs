@@ -25,8 +25,10 @@ use moq_net::Timestamp;
 /// 500 ms without one, and a viewer joining mid-stillness waits for the next
 /// frame to open its group. An unchanged picture encodes as a skip frame of a
 /// few dozen bytes, so this costs next to nothing.
+/// 50 ms because CBR rate control refills per frame, so a still picture only sharpens
+/// as fast as it repeats; much shorter (33 ms) would slip repeats into a 30 fps game.
 #[cfg(any(target_os = "linux", target_os = "macos", ios_capture, target_os = "windows", test))]
-const REPEAT: Duration = Duration::from_millis(250);
+const REPEAT: Duration = Duration::from_millis(50);
 
 /// The producer/consumer rendezvous for a single capture session.
 pub(super) struct FrameChannel {
@@ -92,7 +94,7 @@ impl FrameChannel {
 	}
 
 	/// A channel for a source that delivers only when its picture changes:
-	/// [`recv`](Self::recv) repeats the last frame once 250 ms, or `interval` if
+	/// [`recv`](Self::recv) repeats the last frame once 50 ms, or `interval` if
 	/// longer, pass without a new one.
 	#[cfg(any(target_os = "linux", target_os = "macos", ios_capture, target_os = "windows", test))]
 	pub(super) fn repeating(interval: Duration) -> Arc<Self> {
@@ -617,7 +619,7 @@ mod tests {
 		chan.push(frame(1));
 		assert_eq!(next(&chan).await, (1, 0));
 		for repeat in 1..=4 {
-			assert_eq!(next(&chan).await, (1, repeat * 250));
+			assert_eq!(next(&chan).await, (1, repeat * 50));
 		}
 	}
 
@@ -629,8 +631,8 @@ mod tests {
 			assert_eq!(next(&chan).await, (step, u128::from(step) * 33));
 			tokio::time::advance(std::time::Duration::from_millis(33)).await;
 		}
-		// The last change was at 297 ms, so its repeat waits until 547 ms.
-		assert_eq!(next(&chan).await, (9, 547));
+		// The last change was at 297 ms, so its repeat waits until 347 ms.
+		assert_eq!(next(&chan).await, (9, 347));
 	}
 
 	/// A paced channel holds a change that comes early until its slot, where a
@@ -657,7 +659,7 @@ mod tests {
 			100
 		);
 		assert_eq!(chan.skipped(), 0, "a frame held for its slot was not missed");
-		assert_eq!(next(&chan).await, (3, 350));
+		assert_eq!(next(&chan).await, (3, 200));
 		// Past its slot, a frame the consumer has not reached is missed when replaced.
 		tokio::time::advance(std::time::Duration::from_millis(200)).await;
 		chan.push(frame(4));
@@ -694,9 +696,9 @@ mod tests {
 		chan.push(frame(1));
 		next(&chan).await;
 		for _ in 0..4 {
-			assert!(quiet(&chan, std::time::Duration::from_millis(60)).await);
+			assert!(quiet(&chan, std::time::Duration::from_millis(10)).await);
 		}
-		assert_eq!(next(&chan).await, (1, 250));
+		assert_eq!(next(&chan).await, (1, 50));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -704,14 +706,14 @@ mod tests {
 		let chan = FrameChannel::repeating(std::time::Duration::from_millis(33));
 		chan.push(frame(1));
 		next(&chan).await;
-		assert_eq!(next(&chan).await, (1, 250));
+		assert_eq!(next(&chan).await, (1, 50));
 		// Pushed but not yet read when the source invalidated it.
 		chan.push(frame(9));
 		chan.forget();
 		assert!(quiet(&chan, std::time::Duration::from_secs(5)).await);
 		chan.push(frame(2));
-		assert_eq!(next(&chan).await, (2, 5_250));
-		assert_eq!(next(&chan).await, (2, 5_500));
+		assert_eq!(next(&chan).await, (2, 5_050));
+		assert_eq!(next(&chan).await, (2, 5_100));
 	}
 
 	/// A frame captured just before a repeat was stamped, but pushed after it.
@@ -720,22 +722,22 @@ mod tests {
 		let chan = FrameChannel::repeating(std::time::Duration::from_millis(33));
 		chan.push(frame(1));
 		next(&chan).await;
-		assert_eq!(next(&chan).await, (1, 250));
+		assert_eq!(next(&chan).await, (1, 50));
 		chan.push_at(
 			frame(2),
-			chan.epoch.saturating_add(std::time::Duration::from_millis(240)),
+			chan.epoch.saturating_add(std::time::Duration::from_millis(40)),
 		);
 		let late = chan.recv().await.unwrap().unwrap();
-		assert_eq!(late.timestamp.as_micros().unwrap(), 250_001);
+		assert_eq!(late.timestamp.as_micros().unwrap(), 50_001);
 		// A forgotten picture still keeps the stream from rewinding.
 		chan.forget();
 		chan.push_at(
 			frame(3),
-			chan.epoch.saturating_add(std::time::Duration::from_millis(245)),
+			chan.epoch.saturating_add(std::time::Duration::from_millis(45)),
 		);
 		assert_eq!(
 			chan.recv().await.unwrap().unwrap().timestamp.as_micros().unwrap(),
-			250_002
+			50_002
 		);
 	}
 
@@ -793,7 +795,7 @@ mod tests {
 		let mut producer = Publisher::new(track, reserved, rendition).unwrap();
 		assert!(producer.demand().wanted());
 
-		for step in 0..10u128 {
+		for step in 0..50u128 {
 			let frame = chan.recv().await.unwrap().unwrap();
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				producer.publish(&encoded).unwrap();
@@ -803,9 +805,9 @@ mod tests {
 					break frame;
 				}
 			};
-			assert_eq!(received.timestamp.as_micros().unwrap(), step * 250_000);
-			// The default join is 2 s, eight repeats.
-			assert_eq!(received.keyframe, step % 8 == 0, "frame {step}");
+			assert_eq!(received.timestamp.as_micros().unwrap(), step * 50_000);
+			// The default join is 2 s, forty repeats.
+			assert_eq!(received.keyframe, step % 40 == 0, "frame {step}");
 		}
 	}
 }

@@ -975,10 +975,10 @@ mod tests {
     #[test]
     fn texto_no_ar_soma_o_upload_a_partir_de_dois() {
         let d = Duration::from_secs(12 * 60);
-        assert_eq!(texto_no_ar(d, 2, 8000), "há 12 min, 2 assistindo (até 16 Mbps de upload)");
-        assert_eq!(texto_no_ar(d, 1, 8000), "há 12 min, 1 assistindo");
-        assert_eq!(texto_no_ar(Duration::ZERO, 0, 8000), "agora, 0 assistindo");
-        assert_eq!(texto_no_ar(d, 3, 4500), "há 12 min, 3 assistindo (até 14 Mbps de upload)");
+        assert_eq!(texto_no_ar(d, 2, 10000), "há 12 min, 2 assistindo (até 20 Mbps de upload)");
+        assert_eq!(texto_no_ar(d, 1, 10000), "há 12 min, 1 assistindo");
+        assert_eq!(texto_no_ar(Duration::ZERO, 0, 10000), "agora, 0 assistindo");
+        assert_eq!(texto_no_ar(d, 3, 6000), "há 12 min, 3 assistindo (até 18 Mbps de upload)");
     }
 
     /// The first `fc-list` of a busy machine can miss its deadline: that character must not stay a box.

@@ -21,7 +21,7 @@
 //!   grant is asked for again rather than silently resumed.
 //! - Compositors only deliver frames on damage, so a still screen would starve
 //!   the encoder and stall the player. The screen's channel repeats the last
-//!   frame at a 4 Hz floor (see [`FrameChannel::repeating`]). Cameras deliver
+//!   frame at a 20 Hz floor (see [`FrameChannel::repeating`]). Cameras deliver
 //!   every interval, so their channels never repeat.
 
 use std::borrow::Cow;

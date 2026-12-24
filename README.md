@@ -36,8 +36,8 @@ A interface é em português.
 
 | Qualidade | Vídeo | Upload por pessoa assistindo |
 | --- | --- | --- |
-| Alta | até 1080p60 | 8 Mbit/s |
-| Média | até 720p60 | 4,5 Mbit/s |
+| Alta | até 1080p60 | 10 Mbit/s |
+| Média | até 720p60 | 6 Mbit/s |
 
 O vídeo usa uma ligação direta entre os dois lados, então a rede precisa permitir conexões P2P.
 

@@ -17,8 +17,8 @@ android {
         applicationId = "com.mkv.live"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.0"
+        versionCode = 6
+        versionName = "1.0.1"
         buildConfigField("boolean", "OFFICIAL", "$oficial")
         // `scripts/assinar.sh` reads this from the manifest: R8 drops the field above.
         manifestPlaceholders["compilacao"] = if (oficial) "oficial" else "propria"

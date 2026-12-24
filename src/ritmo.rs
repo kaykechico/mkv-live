@@ -26,7 +26,7 @@ const SEM_QUADRO: Duration = Duration::from_secs(5);
 /// Same, while another rung is on its way and a picture has been seen: a step down lets go of the picture on screen, and
 /// the library gives the next one 15 s to arrive.
 const NA_TROCA: Duration = Duration::from_secs(20);
-/// Bits a second. The sound alone takes about 200 k (128 k of Opus in 100 packets a second), the smallest rung 1500 k:
+/// Bits a second. The sound alone takes about 200 k (128 k of Opus in 100 packets a second), the smallest rung 2250 k:
 /// above this, pictures are arriving.
 const SO_SOM: u64 = 500_000;
 /// Stands for the network path in what the library reads: a new number makes it forget what the link taught it.
@@ -93,10 +93,10 @@ fn degrau_acima(taxas: &[(&str, Option<u64>)], atual: &str) -> Option<u64> {
 }
 
 /// How late the newest pictures come out, by the least late of them. A decoder may wait for the next two pictures before
-/// it gives one out, so that much does not count. `None` when there is nothing to judge: a still screen, too few pictures.
+/// it gives one out, so that much does not count. `None` when there is nothing to judge: the source stopped, too few pictures.
 ///
 /// Lateness counts from the fastest arrival still in the log (about 8 s), so the clocks of the two PCs do not matter.
-// shortcut: a decoder that holds 11 or more pictures of a 30 fps rung always looks late, subtract its own holding time if one shows up.
+// shortcut: a decoder that holds 11 or more pictures at 30 fps, or 8 of a still screen (20 a second), always looks late, subtract its own holding time if one shows up.
 pub(crate) fn atraso(quadros: &[FrameTiming], agora: Instant) -> Option<Duration> {
     let video: Vec<_> = quadros.iter().filter(|q| q.kind == MediaKind::Video).collect();
     let recentes = video.iter().rev().take_while(|q| agora.saturating_duration_since(q.decoded) < JANELA).count();
@@ -234,6 +234,8 @@ mod tests {
         assert!(fila(|_| 20, |n| 40 + n * 5), "CPU lenta: chega na hora, sai atrasado");
         // Android's decoder can hold a picture until the next one arrives.
         assert_eq!(fila_a(400_000, Duration::ZERO, |_| 20, |_| 420), None, "tela quase parada");
+        assert!(fila_a(50_000, Duration::ZERO, |_| 20, |_| 340).unwrap() < ATRASO, "tela parada, 20 repetições por segundo e seis retidas");
+        assert!(fila_a(50_000, Duration::ZERO, |_| 20, |n| 40 + n * 5).unwrap() > ATRASO, "tela parada e atraso crescendo");
         assert!(fila_a(166_667, Duration::ZERO, |_| 20, |_| 353).unwrap() < ATRASO, "6 quadros por segundo e dois retidos");
         assert!(fila_a(166_667, Duration::ZERO, |_| 20, |n| 40 + n * 10).unwrap() > ATRASO, "6 quadros por segundo e atraso crescendo");
     }
@@ -346,7 +348,7 @@ mod tests {
 
     #[test]
     fn sobe_um_degrau_por_vez() {
-        let taxas = [("1080p", Some(8_000)), ("720p", Some(4_500)), ("480p", Some(1_500))];
+        let taxas = [("1080p", Some(10_000)), ("720p", Some(6_000)), ("480p", Some(2_250))];
         let cabe = |atual| {
             let teto = degrau_acima(&taxas, atual);
             taxas.iter().filter(|(_, t)| teto.is_none_or(|teto| t.unwrap() as f64 * Adaptation::default().fit_ratio <= teto as f64)).count()
@@ -355,6 +357,6 @@ mod tests {
         assert_eq!((cabe("480p"), cabe("720p"), cabe("1080p")), (2, 3, 3));
         assert_eq!(degrau_acima(&taxas, "sumiu"), None);
         // The ladder is by rate, whatever order the catalog gives while the rungs are rebuilt.
-        assert_eq!(degrau_acima(&[("1080p", Some(8_000)), ("480p", Some(1_500)), ("720p", Some(4_500))], "720p"), Some(10_001));
+        assert_eq!(degrau_acima(&[("1080p", Some(10_000)), ("480p", Some(2_250)), ("720p", Some(6_000))], "720p"), Some(12_501));
     }
 }

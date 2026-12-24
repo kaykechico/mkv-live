@@ -728,7 +728,7 @@ mod tests {
         .unwrap()
     }
 
-    /// What the smallest rung really sends: 30 fps, about 1500 kbps, a keyframe every 2 s.
+    /// What the smallest rung really sends: 30 fps, about 2250 kbps, a keyframe every 2 s.
     #[tokio::test(flavor = "multi_thread")]
     async fn o_480p_tem_chave_a_cada_2_s() {
         let t = publicar(fonte_com_ruido(), None, Qualidade::Media, false).await.unwrap();
@@ -757,7 +757,7 @@ mod tests {
         let entre: Vec<_> = chaves.windows(2).map(|c| (c[1] - c[0]) as f64 / 1e6).collect();
         eprintln!("480p: {fps:.1} fps, {kbps:.0} kbps, chaves a cada {entre:?} s");
         assert!((28.0..31.0).contains(&fps), "{fps}");
-        assert!((1100.0..1900.0).contains(&kbps), "{kbps}");
+        assert!((1650.0..2850.0).contains(&kbps), "{kbps}");
         assert!(entre.len() >= 3 && entre.iter().all(|s| (1.9..2.1).contains(s)), "{entre:?}");
         t.parar().await;
         sessao.fechar().await;
