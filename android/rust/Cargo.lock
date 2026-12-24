@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "iroh-live-android"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "atualiza",
  "cpal",

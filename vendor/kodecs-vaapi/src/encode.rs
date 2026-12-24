@@ -90,12 +90,11 @@ pub const MAX_QP: u8 = 51;
 /// motion run half again over the bitrate on radeonsi. It is also what a still
 /// scene banks: the first busy frames after one spend all of it. That does not
 /// hold the busy second to this many frames over: radeonsi, asked for 2 Mbit/s,
-/// peaked at 4.83 Mbit/s in H.264 as a still picture turned to noise (4.38 with
-/// three frames). Three frames starved the keyframes: at
-/// 1080p60 and 8 Mbit/s they came out at 27-28 dB PSNR, against 30-32 dB with six,
-/// which adds no stall on a 12 Mbit/s link (median lateness 23 ms with three, 44 ms
-/// with six, 86 ms with ten).
-pub const HRD_FRAMES: u32 = 6;
+/// peaked at 5.41 Mbit/s in H.264 as a still picture turned to noise. Twelve,
+/// for the keyframe an encoder opens with: at 1080p60 and 10 Mbit/s a desktop's
+/// comes out at 35.5 dB PSNR and dense text's at 23.7, taking up to 184 ms of a
+/// 12 Mbit/s link, and a game at 30 fps queues 360 ms on that link.
+pub const HRD_FRAMES: u32 = 12;
 /// Window over which libva's rate controller targets the configured bitrate; matches cros-codecs.
 pub const RATE_CONTROL_WINDOW_MS: u32 = 1_500;
 /// `max_frame_num` upper bound for the low-delay GOP; matches cros-codecs.
@@ -293,6 +292,8 @@ pub struct Encoder {
 	rate_control: RateControl,
 	/// The frame rate the rate control is told. See [`Encoder::set_frame_rate`].
 	rate: u32,
+	/// Under CBR, the budget banked since the rate control was last configured.
+	banked: Banked,
 	/// Reads back the H.264 slice headers the driver writes.
 	headers: Parser,
 
@@ -456,6 +457,7 @@ impl Encoder {
 			compute_retry: Retry::default(),
 			reset_rate_control: false,
 			rate_control,
+			banked: Banked::default(),
 			coded,
 			context,
 			_va_config: va_config,
@@ -721,7 +723,9 @@ impl Encoder {
 		)))?);
 
 		// The HRD above stays sized for the declared rate: a slow source gets the same largest picture.
-		let framerate = EncMiscParameterFrameRate::new(self.rate, 0);
+		// One less while nudged, see [`Banked`].
+		let rate = self.banked.declared(self.rate);
+		let framerate = EncMiscParameterFrameRate::new(rate, 0);
 		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(framerate)))?);
 
 		let picture = picture.begin().map_err(|e| anyhow::anyhow!("picture begin: {e:?}"))?;
@@ -735,6 +739,9 @@ impl Encoder {
 
 		// The reconstructed surface syncs implicitly; read the coded bitstream.
 		let bitstream = self.read_coded()?;
+		if self.rate_control == RateControl::Constant {
+			self.banked.coded(bits_per_second, rate, bitstream.len(), is_idr);
+		}
 		self.reference = Some((recon_idx, self.counter));
 		self.counter += 1;
 		self.idrs = self.idrs.wrapping_add(u32::from(is_idr));
@@ -996,6 +1003,41 @@ impl Retry {
 			self.at = None;
 		}
 		due
+	}
+}
+
+/// Banked budget, in bits, at which the declared frame rate is nudged at 10 Mbit/s and above; below, the same 6.7 s
+/// of budget, safe whether the driver's limit is fixed or follows the bitrate. Half of it on a keyframe: a nudge
+/// restarts the rate control with an empty bank, and a keyframe soon after comes out starved.
+const BANKED_LIMIT: u64 = 1 << 26;
+
+/// The budget CBR has banked since it was last configured. radeonsi's VCE keeps what pictures leave unspent, and
+/// past about 133 Mbit of it (RX 580, 1080p at 10 Mbit/s and 720p at 6) the quantizer climbs from 24 to 36 while the stream stays
+/// under its bitrate, motion falling from 41 to 25 dB with no recovery in 240 s. Its reset flag does nothing; a new
+/// frame rate configures the rate control again, so the rate declared moves by one picture a second and back.
+#[derive(Default)]
+struct Banked {
+	bits: u64,
+	nudged: bool,
+}
+
+impl Banked {
+	/// The frame rate to declare for a source at `rate`.
+	fn declared(&self, rate: u32) -> u32 {
+		if self.nudged && rate > 1 { rate - 1 } else { rate }
+	}
+
+	/// Counts a picture of `bytes` bytes, budgeted at `bitrate` over `rate` pictures a second.
+	fn coded(&mut self, bitrate: u32, rate: u32, bytes: usize, keyframe: bool) {
+		let budget = u64::from(bitrate / rate.max(1));
+		self.bits = (self.bits + budget).saturating_sub(bytes as u64 * 8);
+		let limit = (BANKED_LIMIT * u64::from(bitrate) / 10_000_000).min(BANKED_LIMIT);
+		if self.bits >= limit >> u32::from(keyframe) {
+			*self = Self {
+				bits: 0,
+				nudged: !self.nudged,
+			};
+		}
 	}
 }
 
@@ -1428,6 +1470,49 @@ fn packed_header(kind: EncPackedHeaderType, data: &[u8], bits: usize) -> [Buffer
 
 #[cfg(test)]
 mod tests {
+	/// radeonsi's CBR breaks once about 130 Mbit of budget go unspent, so the declared rate must change well before
+	/// that, after some seconds of budget at a lower bitrate, and only then: every change costs a reconfiguration.
+	#[test]
+	fn the_declared_rate_changes_before_too_much_budget_is_banked() {
+		// Pictures of `bytes` until the declared rate changes, and the budget left unspent until then.
+		let until_changed = |banked: &mut super::Banked, bitrate: u32, rate: u32, bytes: usize| {
+			let was = banked.declared(rate);
+			let mut unspent = 0u64;
+			(1..=10_000).find_map(|n| {
+				let declared = banked.declared(rate);
+				unspent += u64::from(bitrate / declared).saturating_sub(bytes as u64 * 8);
+				banked.coded(bitrate, declared, bytes, false);
+				(banked.declared(rate) != was).then_some((n, unspent))
+			})
+		};
+		// A still screen on the 1080p and 480p rungs, then again from the nudged rate back to the plain one.
+		for (bitrate, rate, bytes) in [(10_000_000, 60, 8_000), (3_000_000, 40, 3_000)] {
+			let mut banked = super::Banked::default();
+			for declared in [rate - 1, rate] {
+				let (_, unspent) = until_changed(&mut banked, bitrate, rate, bytes).expect("a still screen changes it");
+				assert_eq!(banked.declared(rate), declared);
+				let seconds = unspent as f64 / f64::from(bitrate);
+				assert!((3.0..10.0).contains(&seconds) && unspent < 100_000_000, "{bitrate}: {unspent}");
+			}
+		}
+		// A source at 30 pictures a second banks twice as much a picture, so it changes sooner.
+		let (slow, unspent) = until_changed(&mut super::Banked::default(), 10_000_000, 30, 1_000).expect("at 30 too");
+		assert!(slow < 250 && unspent < 100_000_000, "{slow} {unspent}");
+		// Pictures that spend their budget bank nothing.
+		assert_eq!(until_changed(&mut super::Banked::default(), 10_000_000, 60, 21_000), None);
+		// A keyframe changes it at half the budget, to leave the next keyframe the longest way off.
+		let mut banked = super::Banked {
+			bits: super::BANKED_LIMIT / 2,
+			nudged: false,
+		};
+		banked.coded(10_000_000, 60, 20_000, false);
+		assert_eq!(banked.declared(60), 60);
+		banked.coded(10_000_000, 60, 0, true);
+		assert_eq!(banked.declared(60), 59);
+		// No rate to nudge.
+		assert_eq!(super::Banked { bits: 0, nudged: true }.declared(1), 1);
+	}
+
 	use std::path::PathBuf;
 	use std::process::Command;
 
@@ -1704,6 +1789,53 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// The drift [`Banked`](super::Banked) avoids, on the hardware: a still screen long enough to bank far past the
+	/// limit, then scrolling text, whose quantizer stays at the floor. It reaches 30 and more without the nudge.
+	#[test]
+	#[ignore = "requires a VA-API render node"]
+	fn motion_after_a_long_still_screen_keeps_its_quantizer() {
+		let (width, height) = (1920, 1080);
+		let mut encoder = encoder(Config {
+			framerate: 60,
+			..crate::testing::encode_config(width, height, 10_000_000, 120)
+		});
+		let (width, height) = (width as usize, height as usize);
+		// Lines of small random marks on white, taller than the picture, to scroll through.
+		let mut seed = 0x2545_f491_u32;
+		let mut page = vec![235u8; width * (height + 4800)];
+		for y in (0..height + 4800).step_by(2).filter(|y| y % 18 < 12) {
+			for x in (0..width).step_by(2).filter(|x| x % 10 < 8) {
+				seed ^= seed << 13;
+				seed ^= seed >> 17;
+				seed ^= seed << 5;
+				if seed % 3 == 0 {
+					for row in [y, y + 1] {
+						page[row * width + x..][..2].fill(16);
+					}
+				}
+			}
+		}
+		let mut picture = vec![128u8; width * height * 3 / 2];
+		let mut headers = super::Parser::new(usize::MAX);
+		let mut quantizers = Vec::new();
+		let still = 1_500;
+		for index in 0..still + 1_200 {
+			// Ten rows a picture, and no movement until the still stretch is over.
+			let top = usize::saturating_sub(index, still) * 10 % 4800;
+			picture[..width * height].copy_from_slice(&page[top * width..][..width * height]);
+			let unit = encoder.encode_nv12(&picture, false).expect("encode");
+			let mut rest = unit.as_slice();
+			while let Ok(Some(nal)) = kodecs_h264::split_annex_b(&mut rest, usize::MAX) {
+				if let Ok(kodecs_h264::Unit::Slice { header, .. }) = headers.parse(nal) {
+					quantizers.push(f64::from(header.slice_qp));
+				}
+			}
+		}
+		assert_eq!(quantizers.len(), still + 1_200);
+		let mean = quantizers[quantizers.len() - 300..].iter().sum::<f64>() / 300.0;
+		assert!(mean < 28.0, "the last 300 moving pictures averaged QP {mean:.1}");
 	}
 
 	/// A picture coded to nothing is refused, with no segment or with empty ones.

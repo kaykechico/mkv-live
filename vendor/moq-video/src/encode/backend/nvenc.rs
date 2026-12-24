@@ -558,7 +558,7 @@ impl Backend for Nvenc {
 /// The peak to hold the session to while the source sends `rate` pictures a second against the `declared` ones: NVENC
 /// shares the peak out over the frame rate it opened with and has no other way to learn a slower one.
 ///
-/// The VBV moves with the peak, up to twice [`VBV_FRAMES`] frames of the bitrate, which is what VA-API holds to.
+/// The VBV moves with the peak, up to twice [`VBV_FRAMES`] frames of the bitrate, half of what VA-API holds to.
 fn held_peak(cap: u32, declared: u32, rate: u32) -> u32 {
 	let raised = u64::from(cap) * u64::from(declared) / u64::from(rate.max(1));
 	raised.min(u64::from(cap) * 2).min(u64::from(u32::MAX)) as u32

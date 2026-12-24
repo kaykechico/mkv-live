@@ -75,8 +75,8 @@ const MIN_QP: u8 = 24;
 
 /// The rate controller's buffer, in frames of the bitrate. A second of buffer
 /// lets a busy second after a still one run that much over the cap; six frames
-/// is what VA-API holds to, three having starved its keyframes (see
-/// `kodecs_vaapi`'s `HRD_FRAMES`).
+/// is what VA-API held to, three having starved its keyframes, before radeonsi's
+/// opening keyframe called for twelve (see `kodecs_vaapi`'s `HRD_FRAMES`).
 const BUFFER_FRAMES: u32 = 6;
 
 /// The encoder MFT. A hardware one is asynchronous, and an asynchronous MFT has to

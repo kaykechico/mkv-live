@@ -3609,7 +3609,7 @@ dependencies = [
 
 [[package]]
 name = "mkv-live"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "atualiza",
  "eframe",

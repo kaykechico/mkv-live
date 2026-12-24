@@ -847,8 +847,8 @@ mod tests {
 
 	/// A still picture that turns to noise is held to the bitrate about as well
 	/// as noise throughout: the first busy frames spend what the still one left in
-	/// the [`HRD_FRAMES`] buffer. A known failure on radeonsi, which peaks at 4.83
-	/// Mbit/s with six frames. With three it was measured at 2.18 to 2.24 Mbit/s
+	/// the [`HRD_FRAMES`] buffer. A known failure on radeonsi, which peaks at 5.41
+	/// Mbit/s with twelve frames (4.83 with six). With three it was measured at 2.18 to 2.24 Mbit/s
 	/// here on an RX 9070 (Mesa
 	/// 26.0.8 and 26.3) and a Radeon 610M (Mesa 26.3); FFmpeg's
 	/// `{h264,hevc}_vaapi` with a second of buffer, as OBS sets it, peaked at
@@ -918,9 +918,11 @@ mod tests {
 		use super::super::test_util::still_keyframe;
 
 		for codec in [Codec::H264, Codec::H265] {
+			// Half the default rate, so the 12-frame HRD holds the tight budget this test needs.
 			let at = |qp| Config {
 				codec,
 				qp,
+				bitrate: Some(moq_net::bandwidth::Rate::from_kbps(700)),
 				..config_at(Size::new(640, 360))
 			};
 			let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
