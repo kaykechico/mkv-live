@@ -1,0 +1,112 @@
+#version 450
+// Scales a linear NV12 or packed RGB buffer into a linear NV12 buffer.
+// Rebuild with: glslc -O --target-env=vulkan1.1 compute.comp -o compute.spv
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) writeonly buffer Target { uint target[]; };
+layout(push_constant) uniform Push {
+	uvec2 source_size;
+	uvec2 target_size;
+	// Offset and pitch of the first plane, then of the chroma plane, in bytes.
+	uvec4 source_planes;
+	uvec4 target_planes;
+	// RGB to Y, U and V: three weights and an offset.
+	vec4 to_y;
+	vec4 to_u;
+	vec4 to_v;
+	// Bit positions of R, G and B in a pixel, or all zero for NV12.
+	uvec4 shifts;
+};
+
+bool rgb() { return shifts.xyz != uvec3(0); }
+
+vec3 pixel(ivec2 at) {
+	at = clamp(at, ivec2(0), ivec2(source_size) - 1);
+	uint word = source[(source_planes.x + uint(at.y) * source_planes.y) / 4 + uint(at.x)];
+	return vec3((uvec3(word) >> shifts.xyz) & 255u) / 255.0;
+}
+
+float luma(ivec2 at) {
+	at = clamp(at, ivec2(0), ivec2(source_size) - 1);
+	uint byte = source_planes.x + uint(at.y) * source_planes.y + uint(at.x);
+	return float((source[byte / 4] >> (byte % 4 * 8)) & 255u) / 255.0;
+}
+
+vec2 chroma(ivec2 at) {
+	at = clamp(at, ivec2(0), ivec2(source_size + 1) / 2 - 1);
+	uint byte = source_planes.z + uint(at.y) * source_planes.w + uint(at.x) * 2;
+	uint pair = source[byte / 4] >> (byte % 4 * 8);
+	return vec2(pair & 255u, (pair >> 8) & 255u) / 255.0;
+}
+
+// Bilinear, at a position in source pixels.
+#define BILINEAR(name, type, fetch) \
+	type name(vec2 at) { \
+		at -= 0.5; \
+		ivec2 base = ivec2(floor(at)); \
+		vec2 part = at - vec2(base); \
+		return mix(mix(fetch(base), fetch(base + ivec2(1, 0)), part.x), \
+			mix(fetch(base + ivec2(0, 1)), fetch(base + ivec2(1, 1)), part.x), part.y); \
+	}
+BILINEAR(smooth_pixel, vec3, pixel)
+BILINEAR(smooth_luma, float, luma)
+BILINEAR(smooth_chroma, vec2, chroma)
+
+// The average of `taps` bilinear taps spread over the `span` source pixels one
+// target pixel covers. A tap reaches two pixels, so past a 2x downscale one of
+// them would skip pixels and alias. One tap is the plain bilinear sample.
+#define AREA(name, type, tap) \
+	type name(vec2 at, vec2 span, ivec2 taps) { \
+		type sum = type(0.0); \
+		for (int y = 0; y < taps.y; y++) \
+			for (int x = 0; x < taps.x; x++) \
+				sum += tap(at + ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * span); \
+		return sum / float(taps.x * taps.y); \
+	}
+AREA(area_pixel, vec3, smooth_pixel)
+AREA(area_luma, float, smooth_luma)
+AREA(area_chroma, vec2, smooth_chroma)
+
+uint quantize(float value) { return uint(clamp(value, 0.0, 1.0) * 255.0 + 0.5); }
+
+// One invocation writes a 4x2 block: two words of luma and one of chroma.
+void write_block(uvec2 block) {
+	vec2 scale = vec2(source_size) / vec2(target_size);
+	ivec2 taps = clamp(ivec2(ceil(scale / 2.0)), 1, 4);
+	// One RGB chroma sample stands for two target pixels a side, so past a 2x
+	// downscale it takes taps for twice the span.
+	ivec2 rgb_taps = mix(ivec2(1), clamp(ivec2(ceil(scale)), 1, 4), greaterThan(scale, vec2(2.0)));
+	for (uint row = 0; row < 2; row++) {
+		uint word = 0;
+		for (uint column = 0; column < 4; column++) {
+			vec2 at = (vec2(block + uvec2(column, row)) + 0.5) * scale;
+			float y = rgb() ? dot(to_y, vec4(area_pixel(at, scale, taps), 1.0)) : area_luma(at, scale, taps);
+			word |= quantize(y) << (column * 8);
+		}
+		target[(target_planes.x + (block.y + row) * target_planes.y + block.x) / 4] = word;
+	}
+	uint word = 0;
+	for (uint pair = 0; pair < 2; pair++) {
+		vec2 at = (vec2(block + uvec2(pair * 2, 0)) + 1.0) * scale;
+		vec2 uv;
+		if (rgb()) {
+			vec4 color = vec4(area_pixel(at, scale * 2.0, rgb_taps), 1.0);
+			uv = vec2(dot(to_u, color), dot(to_v, color));
+		} else {
+			uv = area_chroma(at / 2.0, scale, taps);
+		}
+		word |= (quantize(uv.x) | quantize(uv.y) << 8) << (pair * 16);
+	}
+	target[(target_planes.z + block.y / 2 * target_planes.w + block.x) / 4] = word;
+}
+
+// Rows of blocks per invocation. Fewer, longer waves wait less for a free slot
+// on shader cores a game keeps full.
+const uint ROWS = 8;
+
+void main() {
+	for (uint row = 0; row < ROWS; row++) {
+		uvec2 block = uvec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y * ROWS + row) * uvec2(4, 2);
+		if (all(lessThan(block, target_size))) write_block(block);
+	}
+}

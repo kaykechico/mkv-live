@@ -1,0 +1,27 @@
+[package]
+name = "gles-yuv"
+version = "0.1.0"
+edition = "2024"
+description = "GLES2 shader, texture and draw helpers for the MKV Live Android player"
+authors = ["MKV Live"]
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+glow = "0.18"
+n0-error = "1.0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(docsrs)"] }
+elided_lifetimes_in_paths = "warn"
+unnameable_types = "warn"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+or_fun_call = "warn"
+use_self = "warn"
+unused_async = "warn"
+absolute_paths = "allow"
+manual_let_else = "warn"
+allow_attributes_without_reason = "warn"

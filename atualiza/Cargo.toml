@@ -1,0 +1,25 @@
+[package]
+name = "atualiza"
+version = "0.1.0"
+edition = "2024"
+description = "MKV Live updater: signed manifest, download and swap of the program (no UI)"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+# `Novidade::de_mentira`, for the tests of the apps that use this crate.
+teste = []
+
+# Only crates already in the app's and the Android bridge's Cargo.lock, with no feature that brings a new one.
+[dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# The provider (ring) and the roots (Mozilla's, compiled in) that iroh uses.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["fs", "io-util", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

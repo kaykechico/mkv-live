@@ -1,0 +1,103 @@
+# MKV Live Android build pipeline.
+#
+# Requires:
+#   - ANDROID_HOME (e.g. ~/Android/Sdk)
+#   - cargo-ndk:  cargo install cargo-ndk
+#   - Rust target: rustup target add aarch64-linux-android
+#
+# Usage:
+#   cd android
+#   cargo make apk                   # full build -> release APK, arm64 handset
+#   cargo make install               # same, installed on the connected device
+#   cargo make run-on-device         # build, install, launch, stream logs
+#   cargo make logcat                # stream filtered app logs
+#   cargo make clean-jni             # remove the .so files cargo-ndk copied in
+
+[env]
+# Auto-detect NDK: pick the highest version directory under $ANDROID_HOME/ndk.
+ANDROID_NDK_HOME = { script = ["ls -1d ${ANDROID_HOME}/ndk/*/ 2>/dev/null | sort -V | tail -1 | sed 's:/$::'"] }
+NDK_STRIP = "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+ADB = "${ANDROID_HOME}/platform-tools/adb"
+JNILIBS = "app/src/main/jniLibs"
+API_LEVEL = "26"
+APK_PATH = "app/build/outputs/apk/release/app-release.apk"
+APP_ID = "com.mkv.live"
+# Which ABI the native library is built for: `arm64-v8a`, a handset.
+ABI = { value = "arm64-v8a", condition = { env_not_set = ["ABI"] } }
+# `strip` discards debug symbols anyway, so generating them costs a few
+# gigabytes of build directory and several minutes for nothing.
+CARGO_PROFILE_RELEASE_DEBUG = "false"
+
+# ---------- tasks ----------
+
+[tasks.ndk-build]
+description = "Build the Rust cdylib for $ABI via cargo-ndk."
+command = "cargo"
+args = [
+    "ndk", "-t", "${ABI}",
+    "-P", "${API_LEVEL}",
+    "--link-libcxx-shared",
+    "-o", "${JNILIBS}",
+    "build", "--manifest-path", "rust/Cargo.toml", "--release",
+]
+
+[tasks.clean-jni]
+description = "Remove extra .so files that cargo-ndk copies from dependencies."
+script_runner = "@shell"
+script = [
+    "find ${JNILIBS} -name '*.so' ! -name 'libiroh_live_android.so' ! -name 'libc++_shared.so' -delete",
+]
+
+[tasks.strip]
+description = "Strip debug symbols from the native libraries."
+dependencies = ["clean-jni"]
+command = "${NDK_STRIP}"
+args = ["${JNILIBS}/${ABI}/libiroh_live_android.so", "${JNILIBS}/${ABI}/libc++_shared.so"]
+
+[tasks.gradle-apk]
+description = "Build the release APK with Gradle."
+dependencies = ["strip"]
+command = "./gradlew"
+args = ["assembleRelease"]
+
+[tasks.apk]
+description = "Full pipeline: cargo-ndk build -> clean -> strip -> Gradle APK."
+dependencies = ["ndk-build", "gradle-apk"]
+script_runner = "@shell"
+script = ["echo \"APK ready: ${APK_PATH}\""]
+
+[tasks.install]
+description = "Build APK and install on connected device."
+dependencies = ["apk"]
+command = "${ADB}"
+args = ["install", "-r", "${APK_PATH}"]
+
+[tasks.run-on-device]
+description = "Build, install, launch the app, and stream logs to terminal."
+dependencies = ["install"]
+script_runner = "@shell"
+script = [
+    # Force-stop any existing instance so we get a clean logcat.
+    "${ADB} shell am force-stop ${APP_ID}",
+    # Clear logcat buffer before launch.
+    "${ADB} logcat -c",
+    # Launch the main activity.
+    "${ADB} shell am start -n ${APP_ID}/com.n0.irohlive.demo.MainActivity",
+    # Stream filtered logs: Ctrl-C to stop.
+    "${ADB} logcat 'iroh_live:V' 'MkvLive:V' 'AndroidRuntime:E' 'System.err:W' '*:S'",
+]
+
+[tasks.logcat]
+description = "Stream logs filtered to the app."
+script_runner = "@shell"
+script = [
+    "${ADB} logcat -c",
+    "${ADB} logcat 'iroh_live:V' 'MkvLive:V' 'AndroidRuntime:E' 'System.err:W' '*:S'",
+]
+
+[tasks.logcat-pid]
+description = "Stream all logs for the running app process."
+script_runner = "@shell"
+script = [
+    "${ADB} logcat --pid=$(${ADB} shell pidof -s ${APP_ID})",
+]

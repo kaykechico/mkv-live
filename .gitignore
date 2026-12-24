@@ -1,0 +1,29 @@
+# Saidas de build
+target/
+dist/
+
+# Ferramentas e notas locais
+/graft/
+.ignore
+.impeccable/
+.superpowers/
+.trail/
+docs/superpowers/
+
+# Android
+.gradle/
+.kotlin/
+build/
+jniLibs/
+local.properties
+
+__pycache__/
+*.jks
+*.keystore
+
+# Notas em Markdown; ficam os READMEs e os creditos de licenca
+*.md
+!README.md
+!README.en.md
+!NOTICE.md
+!CHANGES.md

@@ -1,0 +1,53 @@
+[package]
+name = "mkv-live"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-only"
+repository = "https://github.com/kaykechico/mkv-live"
+
+[dependencies]
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50", default-features = false, features = ["media", "capture", "playback", "render", "pipewire", "crypto-ring", "portmapper", "openh264"] }
+iroh = "1.7"
+tokio = { version = "1", features = ["full"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "wgpu"] }
+moq-ext-egui = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50" }
+epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
+# Already in the tree: maps the system fonts instead of reading them into memory.
+memmap2 = "0.9"
+# The automatic update: signed manifest, download and swap of the program.
+atualiza = { path = "atualiza" }
+# Already in the tree: logs what kept an update from happening.
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50", default-features = false, features = ["vaapi", "nvidia"] }
+eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+# Already in the tree through ashpd: keeps the screen on while watching.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+# Already in the tree through eframe: the title bar, with its name, where the desktop draws none (GNOME).
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+# Already in the tree: tells how long the PC slept.
+libc = "0.2"
+
+# shortcut: forked moq-audio so Linux System capture skips our own playback, and moq-video + kodecs-vaapi so
+# encoding keeps its frame rate beside a game that fills the GPU, redo when bumping iroh-live
+[patch."https://github.com/moq-dev/moq"]
+moq-audio = { path = "vendor/moq-audio" }
+moq-video = { path = "vendor/moq-video" }
+
+[patch.crates-io]
+kodecs-vaapi = { path = "vendor/kodecs-vaapi" }
+
+[dev-dependencies]
+# Only the tests may make a release that was never signed.
+atualiza = { path = "atualiza", features = ["teste"] }
+# Already in the tree through iroh: a test builds one of the library's errors.
+n0-error = "1"
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+opt-level = 3

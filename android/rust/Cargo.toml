@@ -1,0 +1,82 @@
+[package]
+name = "iroh-live-android"
+version = "1.0.0"
+edition = "2024"
+description = "JNI bridge for the MKV Live Android app (watch only)"
+authors = ["MKV Live"]
+# Parts derived from the iroh-live demo keep MIT OR Apache-2.0, see ../NOTICE.md.
+license = "(MIT OR Apache-2.0) AND GPL-3.0-only"
+publish = false
+
+# Standalone package: not part of the desktop crate or of the upstream workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Finds and downloads a newer signed release, as on the desktop.
+atualiza = { path = "../../atualiza" }
+iroh = { version = "1.7.0", default-features = false, features = ["metrics"] }
+# Watch only: `playback` is the speaker and the decoders, with no capture, no
+# microphone and no echo cancellation. ring as the crypto backend: iroh's own
+# default, which cross-compiles with the NDK's C compiler.
+# `portmapper` and `openh264` as in iroh-live's defaults. No `mdns`: see `bind_node`.
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "f17a5d50", default-features = false, features = ["crypto-ring", "playback", "portmapper", "openh264"] }
+# The EGL renderer and JNI handles.
+derive_more = { version = "2.1.1", features = ["debug"] }
+gles-yuv = { path = "../gles-yuv" }
+glow = "0.18"
+khronos-egl = { version = "6", features = ["dynamic"] }
+# `Frame` / `Surface` / `I420`, the vocabulary the decoder and the renderer meet in.
+# `mediacodec` gates `Surface::HardwareBuffer`. moq-video is taken with its
+# default features off, so this crate asks for it. Safe here,
+# because every dependency in this section is already
+# `cfg(target_os = "android")`.
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "333b92575f", default-features = false, features = ["mediacodec"] }
+# Already under moq-audio. `realtime` is what makes its AAudio stream ask for the low latency mode: without it
+# the sound, and the picture that follows it, come out late.
+cpal = { version = "0.18.2", default-features = false, features = ["realtime"] }
+# `NativeWindow`. moq-video no longer re-exports `ndk`, so this names the same
+# 0.9 major its MediaCodec backend links.
+ndk = { version = "0.9", default-features = false, features = ["api-level-26"] }
+# Held at 0.21. jni 0.22 splits `JNIEnv` into an owned `Env` and an
+# `EnvUnowned` that carries no JNI API of its own, which is a safety model
+# rather than a rename: every entry point in this bridge has to be rewritten
+# around it. Worth doing deliberately, on a machine that can build and run for
+# a device, rather than blind.
+jni = "0.21"
+n0-error = "1.0.3"
+ndk-context = "0.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# Our fork, at the same revision: its MediaCodec backend gives each picture without waiting for the next one.
+[patch."https://github.com/moq-dev/moq"]
+moq-video = { path = "../../vendor/moq-video" }
+
+# cpal's `realtime` names this crate, which only its error conversion touches on Android and which is not in the
+# build machine's cache: an empty stand-in with that one type.
+[patch.crates-io]
+audio_thread_priority = { path = "audio_thread_priority" }
+
+# Fat LTO and one codegen unit shrink the .so; panic stays "unwind" so a panic keeps its backtrace in logcat.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(docsrs)"] }
+elided_lifetimes_in_paths = "warn"
+unnameable_types = "warn"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+or_fun_call = "warn"
+use_self = "warn"
+unused_async = "warn"
+absolute_paths = "allow"
+manual_let_else = "warn"
+allow_attributes_without_reason = "warn"

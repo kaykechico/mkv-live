@@ -1,0 +1,6 @@
+app/src/main/jniLibs/
+app/build/
+build/
+.gradle/
+.kotlin/
+rust/target/

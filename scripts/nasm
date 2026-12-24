@@ -1,0 +1,6 @@
+#!/bin/sh
+# Faz o yasm do NDK passar por nasm quando nao ha nasm na maquina (openh264 via nasm-rs).
+yasm=$(ls -1 "${ANDROID_HOME:-$HOME/Android/Sdk}"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/yasm 2>/dev/null | sort -V | tail -1)
+[ -x "$yasm" ] || exit 127
+[ "$1" = -v ] && { echo "NASM version 2.15.05 (yasm)"; exit; }
+exec "$yasm" "$@"
