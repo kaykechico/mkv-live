@@ -12,7 +12,7 @@ mod ui;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Frame, Margin, RichText, Stroke};
-use escolha::{FonteAudio, FonteVideo, Qualidade, SELECAO_CANCELADA, qualidade_efetiva, reachar_audio, reachar_video, rendicoes};
+use escolha::{FonteAudio, FonteVideo, Qualidade, SELECAO_CANCELADA, fixar_audio, fixar_video, juntar_audio, juntar_video, qualidade_efetiva, reachar_audio, reachar_video, rendicoes};
 use moq_ext_egui::{
     egui_wgpu::{RenderState, SurfaceConfig, WgpuConfiguration, WgpuSetup, wgpu},
     egui_wgpu_config,
@@ -21,10 +21,13 @@ use tokio::{
     runtime::Runtime,
     task::{JoinHandle, JoinSet},
 };
-use transmitir::{Fontes, Transmissao};
+use transmitir::{Fontes, Transmissao, Troca};
 use ui::{Ceu, LINHA, NOITE};
 
 const LISTAGEM_FALHOU: &str = "Não foi possível listar telas e janelas. Clique em Atualizar listas.";
+
+/// How often the lists are read again while one of them is open: a program is only listed while it plays.
+const RELER_MENU: Duration = Duration::from_secs(2);
 
 const LISTAGEM_PARCIAL: &str = "Não foi possível listar todas as telas e janelas. Clique em Atualizar listas.";
 
@@ -96,6 +99,19 @@ fn linha_dos_avisos(avisos: Vec<String>) -> String {
 type Discagem = JoinHandle<Result<assistir::Sessao, String>>;
 type Inicio = JoinHandle<Result<Transmissao, String>>;
 
+/// The source picked for the running broadcast.
+#[derive(Clone)]
+enum Escolha {
+    Video(FonteVideo),
+    Audio(FonteAudio),
+}
+
+/// A menu entry whose id is its source's, not its place: the keyboard's focus follows it when the list is read again.
+fn item_de<R>(ui: &mut egui::Ui, chave: impl std::hash::Hash + std::fmt::Debug, conteudo: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let id = ui.make_persistent_id(chave);
+    ui.scope_builder(egui::UiBuilder::new().scope_id(id), conteudo).inner
+}
+
 /// Stops a dial in flight; one that had just succeeded is closed, not dropped.
 async fn abandonar(h: Discagem) {
     h.abort();
@@ -141,6 +157,13 @@ struct App {
     /// Lives while watching or transmitting.
     tela_acesa: Option<sistema::TelaAcesa>,
     iniciando: Option<Inicio>,
+    /// A change of source on the running broadcast: what was picked, and the source being opened.
+    trocando: Option<(Escolha, JoinHandle<Result<Troca, String>>)>,
+    /// Why the last change was not made, lit until "Entendi".
+    alerta_troca: Option<String>,
+    /// The quiet read of the lists behind an open menu, and when the last one began.
+    relendo: Option<JoinHandle<Fontes>>,
+    relida_em: Option<Instant>,
     parando: Option<JoinHandle<()>>,
     /// Closes in flight; the app waits for them on exit, or the broadcaster keeps a ghost viewer.
     fechando: JoinSet<()>,
@@ -190,6 +213,10 @@ impl App {
             listas: None,
             tela_acesa: None,
             iniciando: None,
+            trocando: None,
+            alerta_troca: None,
+            relendo: None,
+            relida_em: None,
             parando: None,
             fechando: JoinSet::new(),
             transmissao: None,
@@ -217,10 +244,101 @@ impl App {
     }
 
     fn atualizar_listas(&mut self) {
+        // The full read wins over one behind a menu.
+        self.relendo = None;
         if self.listas.is_none() {
             self.listas = Some(self.rt.spawn(async {
                 (transmitir::listar_fontes().await, transmitir::hw_disponivel().await)
             }));
+        }
+    }
+
+    /// Reads the lists again while a menu is open: at once on opening, then every `RELER_MENU`.
+    fn reler_no_menu(&mut self, ctx: &egui::Context, aberto: bool) {
+        if !aberto {
+            self.relida_em = None;
+            return;
+        }
+        // Without the hardware probe, and apart from `listas`: nothing is locked or said.
+        if self.relendo.is_none() && self.listas.is_none() && self.relida_em.is_none_or(|i| i.elapsed() >= RELER_MENU) {
+            self.relendo = Some(self.rt.spawn(transmitir::listar_fontes()));
+            self.relida_em = Some(Instant::now());
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn juntar_fontes(&mut self, f: Fontes) {
+        juntar_video(&mut self.fontes.video, &mut self.video, (!f.video_falhou).then_some(f.video));
+        juntar_audio(&mut self.fontes.audio, &mut self.audio, (!f.audio_falhou).then_some(f.audio));
+    }
+
+    fn poll_releitura(&mut self, ctx: &egui::Context) {
+        // Not between a press and its release: the entry under the pointer would become another one.
+        if ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) || !self.relendo.as_ref().is_some_and(|h| h.is_finished()) {
+            return;
+        }
+        let Some(h) = self.relendo.take() else { return };
+        if let Ok(f) = self.rt.block_on(h)
+            && self.listas.is_none()
+        {
+            self.juntar_fontes(f);
+        }
+    }
+
+    /// Opens `escolha` while the current source stays on air.
+    fn pedir_troca(&mut self, escolha: Escolha) {
+        if self.transmissao.is_none() || self.trocando.is_some() {
+            return;
+        }
+        let h = match escolha.clone() {
+            Escolha::Video(v) => self.rt.spawn(async move { transmitir::abrir_video(v).await.map(Troca::Video) }),
+            Escolha::Audio(a) => self.rt.spawn(async move { transmitir::abrir_audio(a).await.map(Troca::Audio) }),
+        };
+        self.trocando = Some((escolha, h));
+        // The last error is old news, and lit it would hide a new failure of the sound.
+        self.alerta_troca = None;
+    }
+
+    fn largar_troca(&mut self) {
+        if let Some((_, h)) = self.trocando.take() {
+            h.abort();
+        }
+    }
+
+    fn poll_trocando(&mut self) {
+        if !self.trocando.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            return;
+        }
+        let Some((escolha, h)) = self.trocando.take() else { return };
+        let r = self.rt.block_on(h).unwrap_or_else(|_| Err("Falha interna.".into()));
+        let Some(t) = &mut self.transmissao else { return };
+        match r {
+            Ok(troca) => match self.rt.block_on(t.trocar(troca)) {
+                // The choice only moves to what really went on air.
+                Ok(()) => match escolha {
+                    Escolha::Video(v) => self.video = Some(fixar_video(&mut self.fontes.video, v)),
+                    Escolha::Audio(a) => self.audio = fixar_audio(&mut self.fontes.audio, a),
+                },
+                Err(m) => self.alerta_troca = Some(format!("A troca não foi feita: {m}")),
+            },
+            // Whoever closed the system's picker knows it.
+            Err(m) if m == SELECAO_CANCELADA => {}
+            Err(m) => {
+                // On air there is no "Atualizar listas": the menu reads the list again by itself.
+                let m = if m == escolha::FONTE_SUMIU { "A janela ou tela escolhida não existe mais. Escolha de novo na lista, que se atualiza sozinha.".into() } else { m };
+                self.alerta_troca = Some(format!("A troca não foi feita: {m}"));
+            }
+        }
+    }
+
+    /// "Entendi" on the broadcast alert.
+    fn entendi(&mut self) {
+        let lido = self.alerta_tx.take();
+        // A dismissed switch alert must not make a dismissed sound failure forgotten.
+        if lido.is_some() && lido == self.alerta_troca {
+            self.alerta_troca = None;
+        } else {
+            self.visto_tx = lido;
         }
     }
 
@@ -236,6 +354,9 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_listas();
         self.poll_iniciando();
+        self.poll_releitura(ctx);
+        // Before the picture's end is looked at: a new source that is ready saves the broadcast.
+        self.poll_trocando();
         if self.parando.as_ref().is_some_and(|h| h.is_finished()) {
             self.parando = None;
         }
@@ -251,7 +372,8 @@ impl App {
             self.atualizar_listas();
         }
         if let Some(t) = &self.transmissao {
-            (self.alerta_tx, self.visto_tx) = alerta_da_falha(t.falha(), self.visto_tx.take());
+            let (falha, visto) = alerta_da_falha(t.falha(), self.visto_tx.take());
+            (self.alerta_tx, self.visto_tx) = (self.alerta_troca.clone().or(falha), visto);
             // Times the run without a relay here too: a covered window draws nothing, so the UI would not ask.
             t.avisos();
         }
@@ -262,7 +384,7 @@ impl App {
         }
         let ocupado = self.ocupado();
         self.atualizacao.poll(ocupado, self.rt.handle());
-        if self.listas.is_some() || self.iniciando.is_some() || self.parando.is_some() || self.conectando.is_some() {
+        if self.listas.is_some() || self.iniciando.is_some() || self.trocando.is_some() || self.relendo.is_some() || self.parando.is_some() || self.conectando.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.sessao.is_some() {
             // Needed to notice the end of the stream when no more frames arrive.
@@ -284,6 +406,12 @@ impl App {
         // Said by the end itself, so not news here.
         let dito = fim.as_deref().is_some_and(|f| transmitir::FIM_SEM_FONTE.contains(&f));
         let aviso = match self.rt.block_on(h) {
+            // On air the menus keep showing what is going out.
+            Ok((f, hw)) if self.transmissao.is_some() => {
+                self.juntar_fontes(f);
+                self.hw = Some(hw);
+                None
+            }
             Ok((mut f, hw)) => {
                 // A listing with no source keeps the last good one and its choice: forgetting them would let the next
                 // listing pick the first screen on its own.
@@ -433,7 +561,9 @@ impl App {
     }
 
     fn parar_transmissao(&mut self) {
+        self.largar_troca();
         if let Some(t) = self.transmissao.take() {
+            self.alerta_troca = None;
             self.alerta_tx = None;
             self.visto_tx = None;
             self.no_ar_desde = None;
@@ -520,30 +650,46 @@ impl App {
         // None = probe still running: show no warning yet.
         let (efetiva, aviso) = qualidade_efetiva(self.qualidade, self.hw.unwrap_or(true));
         let carregando = self.listas.is_some();
-        ui::travados(ui, ocupado, |ui| {
+        let no_ar = self.transmissao.is_some();
+        // On air Vídeo and Áudio stay open, to change what is going out.
+        let travar_fontes = self.iniciando.is_some() || self.parando.is_some() || self.trocando.is_some();
+        let som_falhando = self.transmissao.as_ref().is_some_and(|t| t.falha().is_some());
+        let trocando_video = matches!(self.trocando, Some((Escolha::Video(_), _)));
+        let trocando_audio = matches!(self.trocando, Some((Escolha::Audio(_), _)));
+        let mut pedida = None;
+        let mut menu_aberto = false;
+        ui.scope(|ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 // Qualidade has short options: fixed, so Vídeo and Áudio keep the room their long labels need.
                 let larg_q = 104.0;
                 let larg = ((ui.available_width() - 32.0 - larg_q) / 2.0).max(96.0);
                 let lendo = || RichText::new("Carregando…").color(ui::CREME_SUAVE);
-                ui.vertical(|ui| {
+                let trocando = || RichText::new("Trocando…").color(ui::CREME_SUAVE);
+                ui::travados(ui, travar_fontes, |ui| _ = ui.vertical(|ui| {
                     ui.set_max_width(larg);
                     let nome = ui::rotulo(ui, "Vídeo").id;
                     let r = egui::ComboBox::from_id_salt("video")
                         .width(larg)
                         .truncate()
                         .selected_text(match &video_atual {
+                            _ if trocando_video => trocando(),
                             _ if carregando => lendo(),
                             Some(v) => RichText::new(v.clone()),
                             None => RichText::new("Escolha uma fonte").color(ui::CREME_SUAVE),
                         })
                         .show_ui(ui, |ui| {
+                            menu_aberto = true;
                             ui::itens_truncados(ui, larg);
                             for (i, f) in self.fontes.video.iter().enumerate() {
                                 let nome = f.rotulo();
-                                if ui.selectable_label(self.video == Some(i), &nome).on_hover_text(nome).clicked() {
-                                    self.video = Some(i);
+                                if item_de(ui, f.chave(), |ui| ui.selectable_label(self.video == Some(i), &nome)).on_hover_text(nome).clicked() {
+                                    if no_ar {
+                                        // Even the current one: the system's picker may give another window for it.
+                                        pedida = Some(Escolha::Video(f.clone()));
+                                    } else {
+                                        self.video = Some(i);
+                                    }
                                 }
                             }
                         })
@@ -552,8 +698,8 @@ impl App {
                     if let Some(v) = &video_atual {
                         r.on_hover_text(v);
                     }
-                });
-                ui.vertical(|ui| {
+                }));
+                ui::travados(ui, travar_fontes, |ui| _ = ui.vertical(|ui| {
                     ui.set_max_width(larg);
                     let nome = ui::rotulo(ui, "Áudio").id;
                     let atual = self.fontes.audio.get(self.audio).map(FonteAudio::rotulo);
@@ -561,27 +707,35 @@ impl App {
                         .width(larg)
                         .truncate()
                         .selected_text(match &atual {
+                            _ if trocando_audio => trocando(),
                             _ if carregando => lendo(),
                             a => RichText::new(a.clone().unwrap_or_default()),
                         })
                         .show_ui(ui, |ui| {
+                            menu_aberto = true;
                             ui::itens_truncados(ui, larg);
                             for (i, f) in self.fontes.audio.iter().enumerate() {
                                 let item = egui::Button::selectable(self.audio == i, f.rotulo());
                                 // The "Sistema todo" warning is a sentence: it wraps, names truncate.
                                 let item = if *f == FonteAudio::Sistema { item.wrap() } else { item };
-                                if ui.add(item).on_hover_text(f.rotulo()).clicked() {
-                                    self.audio = i;
+                                if item_de(ui, f.chave(), |ui| ui.add(item)).on_hover_text(f.rotulo()).clicked() {
+                                    if !no_ar {
+                                        self.audio = i;
+                                    } else if self.audio != i || som_falhando {
+                                        pedida = Some(Escolha::Audio(f.clone()));
+                                    }
                                 }
                             }
+                            let nota = RichText::new("Só aparecem os programas que estão tocando som.").size(12.0).color(ui::CREME_SUAVE);
+                            ui.add(egui::Label::new(nota).wrap());
                         })
                         .response
                         .labelled_by(nome);
                     if let Some(a) = atual {
                         r.on_hover_text(a);
                     }
-                });
-                ui.vertical(|ui| {
+                }));
+                ui::travados(ui, ocupado, |ui| _ = ui.vertical(|ui| {
                     ui.set_max_width(larg_q);
                     let nome = ui::rotulo(ui, "Qualidade").id;
                     egui::ComboBox::from_id_salt("qualidade")
@@ -600,9 +754,13 @@ impl App {
                         })
                         .response
                         .labelled_by(nome);
-                });
+                }));
             });
         });
+        self.reler_no_menu(ui.ctx(), menu_aberto);
+        if let Some(e) = pedida {
+            self.pedir_troca(e);
+        }
         // The closed select truncates the label, so the call-voice warning gets its own full line.
         if let Some(a @ FonteAudio::Sistema) = self.fontes.audio.get(self.audio) {
             ui.label(RichText::new(a.rotulo()).size(12.0));
@@ -692,7 +850,7 @@ impl App {
         if let Some(m) = &self.alerta_tx
             && ui::alerta(ui, m)
         {
-            self.visto_tx = self.alerta_tx.take();
+            self.entendi();
         }
         if let Some(a) = aviso {
             ui.label(a);
@@ -903,7 +1061,7 @@ impl App {
             self.copiar_codigo(&ctx);
         }
         if entendi {
-            self.visto_tx = self.alerta_tx.take();
+            self.entendi();
         }
         if parar_tx {
             self.parar_transmissao();
@@ -938,6 +1096,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.largar_troca();
         let t = self.transmissao.take();
         let s = self.sessao.take();
         let parando = self.parando.take();
@@ -1509,6 +1668,147 @@ mod tests {
             }
             assert_eq!(app.alerta_tx.as_deref(), alerta, "{erro}");
         }
+    }
+
+    fn no_ar(rt: &Runtime, app: &mut App) {
+        use iroh_live::media::{VideoSource, video};
+        let padrao = VideoSource::test_pattern(video::Size::new(640, 360), video::FrameRate::new(60, 1).unwrap()).unwrap();
+        app.transmissao = Some(rt.block_on(transmitir::publicar(padrao, None, Qualidade::Media, false)).unwrap());
+    }
+
+    fn ate_a_troca(app: &mut App, ctx: &egui::Context) {
+        while app.trocando.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll(ctx);
+        }
+    }
+
+    /// Only what really went on air moves the choice; its alert stays until "Entendi".
+    #[test]
+    fn troca_cancelada_ou_com_erro_mantem_o_que_esta_no_ar() {
+        let (rt, mut app, ctx) = app();
+        let _g = rt.enter();
+        escolhidos(&mut app);
+        no_ar(&rt, &mut app);
+        let pedida = || Escolha::Audio(FonteAudio::Nenhum);
+        // No "Atualizar listas" on air: the menu refreshes by itself.
+        let sumiu = "A troca não foi feita: A janela ou tela escolhida não existe mais. Escolha de novo na lista, que se atualiza sozinha.";
+        for (erro, alerta) in [(SELECAO_CANCELADA, None), (escolha::FONTE_SUMIU, Some(sumiu)), ("Outra coisa.", Some("A troca não foi feita: Outra coisa."))] {
+            app.trocando = Some((pedida(), rt.spawn(async move { Err(erro.to_string()) })));
+            ate_a_troca(&mut app, &ctx);
+            app.poll(&ctx);
+            assert_eq!((app.audio, app.alerta_tx.as_deref()), (0, alerta), "{erro}");
+            assert!(app.transmissao.is_some());
+        }
+        app.entendi();
+        app.poll(&ctx);
+        assert_eq!((app.alerta_tx.as_deref(), app.visto_tx.as_deref()), (None, None));
+        // A new request takes the old error away, so it does not hide what happens next.
+        app.alerta_troca = Some("velho".into());
+        app.pedir_troca(pedida());
+        assert_eq!(app.alerta_troca, None);
+        app.largar_troca();
+        app.trocando = Some((pedida(), rt.spawn(async { Ok(Troca::Audio(None)) })));
+        ate_a_troca(&mut app, &ctx);
+        assert_eq!((app.audio, app.alerta_tx.as_deref()), (1, None));
+        // A pick that left the list meanwhile is put back in it.
+        let novo = FonteVideo::Janela { id: "7".into(), nome: "jogo".into() };
+        let fonte = iroh_live::media::VideoSource::test_pattern(iroh_live::media::video::Size::new(640, 480), iroh_live::media::video::FrameRate::new(60, 1).unwrap()).unwrap();
+        app.trocando = Some((Escolha::Video(novo.clone()), rt.spawn(async move { Ok(Troca::Video(fonte)) })));
+        ate_a_troca(&mut app, &ctx);
+        assert_eq!(app.video.map(|i| &app.fontes.video[i]), Some(&novo));
+    }
+
+    /// The wiring of the Áudio menu on air, with a choice that opens nothing. Never the Vídeo entries: they would
+    /// open a capture or the system's picker.
+    #[test]
+    fn menu_de_audio_no_ar() {
+        use egui::accesskit::{Node, NodeId, Role};
+        let (rt, mut app, ctx) = app();
+        let _g = rt.enter();
+        ui::aplicar_tema(&ctx);
+        ctx.enable_accesskit();
+        escolhidos(&mut app);
+        app.hw = Some(true);
+        no_ar(&rt, &mut app);
+        let tela = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 416.0));
+        let mut tempo = 0.0;
+        let mut passo = |app: &mut App, events: Vec<egui::Event>| -> Vec<(NodeId, Node)> {
+            tempo += 0.1;
+            let entrada = egui::RawInput { screen_rect: Some(tela), events, time: Some(tempo), ..Default::default() };
+            let mut saida = ctx.run_ui(entrada, |ui| app.tela(ui));
+            saida.textures_delta.clear();
+            saida.platform_output.accesskit_update.expect("accesskit").nodes
+        };
+        let achar = |nos: &[(NodeId, Node)], texto: &str| nos.iter().find(|(_, n)| n.label().or_else(|| n.value()) == Some(texto)).map(|(id, n)| (*id, n.role(), n.bounds().unwrap()));
+        let botao = |c: egui::accesskit::Rect, pressed| {
+            let pos = egui::pos2((c.x0 + c.x1) as f32 / 2.0, (c.y0 + c.y1) as f32 / 2.0);
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]
+        };
+        passo(&mut app, vec![]);
+        passo(&mut app, vec![]);
+        let (_, papel, combo) = achar(&passo(&mut app, vec![]), "Programa: jogo").expect("o campo Áudio");
+        assert_eq!(papel, Role::ComboBox);
+        passo(&mut app, botao(combo, true));
+        passo(&mut app, botao(combo, false));
+        passo(&mut app, vec![]);
+        let antes = achar(&passo(&mut app, vec![]), "Sem áudio").expect("o menu aberto");
+        assert!(app.relendo.is_some(), "o menu aberto pede as listas");
+
+        // The list changes under the menu: the entry keeps its id, so the keyboard's focus goes with it.
+        app.fontes.audio.insert(0, FonteAudio::Programa { id: "/usr/bin/navegador".into(), nome: "navegador".into() });
+        app.audio = 1;
+        passo(&mut app, vec![]);
+        let depois = achar(&passo(&mut app, vec![]), "Sem áudio").unwrap();
+        assert_eq!(depois.0, antes.0);
+        passo(&mut app, botao(depois.2, true));
+        passo(&mut app, botao(depois.2, false));
+        assert!(matches!(app.trocando, Some((Escolha::Audio(FonteAudio::Nenhum), _))), "o clique pede a troca");
+        assert_eq!(app.audio, 1, "a escolha só muda quando vai ao ar");
+        app.largar_troca();
+        passo(&mut app, vec![]);
+
+        // A reading in flight keeps the window repainting, menu closed or not.
+        app.relendo = Some(rt.spawn(std::future::pending()));
+        let parado = egui::Context::default();
+        let mut atraso = Duration::MAX;
+        for _ in 0..4 {
+            let mut saida = parado.run_ui(egui::RawInput::default(), |ui| app.poll(ui.ctx()));
+            saida.textures_delta.clear();
+            atraso = saida.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(atraso <= Duration::from_millis(100), "{atraso:?}");
+
+        // Not between a press and its release.
+        let nova = Fontes { video: vec![], audio: vec![FonteAudio::Sistema, FonteAudio::Nenhum], audio_falhou: false, video_falhou: false };
+        let h = rt.spawn(async { nova });
+        while !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.relendo = Some(h);
+        for eventos in [botao(combo, true), botao(combo, false)] {
+            passo(&mut app, eventos);
+            app.poll(&ctx);
+            assert!(app.relendo.is_some(), "a lista não muda debaixo do ponteiro");
+        }
+        passo(&mut app, vec![]);
+        app.poll(&ctx);
+        assert!(app.relendo.is_none());
+    }
+
+    /// A switch never outlives its broadcast, to land on the next one.
+    #[test]
+    fn troca_depois_de_parar_e_descartada() {
+        let (rt, mut app, ctx) = app();
+        let _g = rt.enter();
+        escolhidos(&mut app);
+        no_ar(&rt, &mut app);
+        app.trocando = Some((Escolha::Audio(FonteAudio::Nenhum), rt.spawn(std::future::pending())));
+        app.parar_transmissao();
+        assert!(app.trocando.is_none());
+        app.trocando = Some((Escolha::Audio(FonteAudio::Nenhum), rt.spawn(async { Ok(Troca::Audio(None)) })));
+        ate_a_troca(&mut app, &ctx);
+        assert_eq!((app.audio, app.alerta_tx.as_deref()), (0, None));
     }
 
     #[test]

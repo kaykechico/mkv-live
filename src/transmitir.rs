@@ -163,6 +163,7 @@ pub struct Transmissao {
     broadcast: LocalBroadcast,
     /// The hardware probe passed, so compressing on the processor is a failure.
     hw: bool,
+    q: Qualidade,
     /// Start of the current run without a home relay, `None` while one is connected.
     sem_relay_desde: Cell<Option<Instant>>,
     /// Rebuilds the ladder when the source changes size.
@@ -339,22 +340,35 @@ fn avisos_de(renditions: &BTreeMap<String, RenditionState>, degraus: &[Rendicao]
     avisos
 }
 
-pub async fn iniciar(v: FonteVideo, a: FonteAudio, q: Qualidade, hw: bool) -> Result<Transmissao, String> {
-    let audio = match a.source() {
-        Some(source) => {
-            let mut c = audio::capture::Config::default();
-            c.source = source;
-            Some(AudioSource::microphone(c).await.map_err(e_audio)?)
-        }
-        None => None,
+/// The sound and the id of the program to wait for if it dies, `None` without sound. The library opens the capture only
+/// once it is on air, so a program that cannot be captured shows in `falha`, not here.
+pub async fn abrir_audio(a: FonteAudio) -> Result<Option<(AudioSource, Option<String>)>, String> {
+    let Some(source) = a.source() else { return Ok(None) };
+    let mut c = audio::capture::Config::default();
+    c.source = source;
+    let fonte = AudioSource::microphone(c).await.map_err(e_audio)?;
+    let programa = match a {
+        FonteAudio::Programa { id, .. } => Some(id),
+        _ => None,
     };
-    let video = VideoSource::capture(v.config()).await.map_err(e)?;
-    let mut t = publicar(video, audio.clone(), q, hw).await?;
-    if let Some(fonte) = audio {
-        let programa = match a {
-            FonteAudio::Programa { id, .. } => Some(id),
-            _ => None,
-        };
+    Ok(Some((fonte, programa)))
+}
+
+pub async fn abrir_video(v: FonteVideo) -> Result<VideoSource, String> {
+    VideoSource::capture(v.config()).await.map_err(e)
+}
+
+/// A source ready to take the place of the one on air.
+pub enum Troca {
+    Video(VideoSource),
+    Audio(Option<(AudioSource, Option<String>)>),
+}
+
+pub async fn iniciar(v: FonteVideo, a: FonteAudio, q: Qualidade, hw: bool) -> Result<Transmissao, String> {
+    let audio = abrir_audio(a).await?;
+    let video = abrir_video(v).await?;
+    let mut t = publicar(video, audio.as_ref().map(|(fonte, _)| fonte.clone()), q, hw).await?;
+    if let Some((fonte, programa)) = audio {
         t.vigiar_audio(fonte, programa);
     }
     Ok(t)
@@ -433,7 +447,7 @@ pub(crate) async fn publicar(
     let tamanho = tokio::spawn(seguir_tamanho(broadcast.clone(), video, q, degraus.clone()));
     // No relay yet counts from here.
     let sem_relay_desde = Cell::new(Some(Instant::now()));
-    Ok(Transmissao { codigo, router, node, broadcast, hw, sem_relay_desde, tamanho, degraus, som: None, falha_audio: RefCell::default() })
+    Ok(Transmissao { codigo, router, node, broadcast, hw, q, sem_relay_desde, tamanho, degraus, som: None, falha_audio: RefCell::default() })
 }
 
 impl Transmissao {
@@ -456,6 +470,44 @@ impl Transmissao {
                 }
             },
         )));
+    }
+
+    /// Puts an open source on air in place of the current one. The viewers stay.
+    pub async fn trocar(&mut self, t: Troca) -> Result<(), String> {
+        match t {
+            Troca::Video(novo) => {
+                // Awaited: the old size watch could otherwise set the old source again after the new one.
+                self.tamanho.abort();
+                let _ = (&mut self.tamanho).await;
+                let tamanho = novo.format().size;
+                let tamanho = (tamanho.width, tamanho.height);
+                let posto = self.broadcast.set_video(novo, video_encoding(self.q, tamanho)).map_err(e);
+                if posto.is_ok() {
+                    *self.degraus.lock().expect("poisoned") = rendicoes(self.q, tamanho);
+                }
+                // Whatever is on air now is watched: the old source, if the new one was refused.
+                if let Some(fonte) = self.broadcast.video_source() {
+                    self.tamanho = tokio::spawn(seguir_tamanho(self.broadcast.clone(), fonte, self.q, self.degraus.clone()));
+                }
+                posto
+            }
+            Troca::Audio(novo) => {
+                // Awaited, for the same reason: it could set the old sound again.
+                if let Some(som) = self.som.take() {
+                    som.abort();
+                    let _ = som.await;
+                }
+                *self.falha_audio.get_mut() = None;
+                match novo {
+                    Some((fonte, programa)) => {
+                        self.broadcast.set_audio(fonte.clone(), audio_encoding()).map_err(e)?;
+                        self.vigiar_audio(fonte, programa);
+                    }
+                    None => self.broadcast.clear_audio(),
+                }
+                Ok(())
+            }
+        }
     }
 
     fn parar_tarefas(&self) {
@@ -690,6 +742,106 @@ mod tests {
             esperar(&t, "não voltou", |s| *s == SlotState::Running).await;
             assert_eq!(t.falha(), None, "volta {volta}");
         }
+        t.parar().await;
+    }
+
+    /// The sources change under a viewer who stays on the same session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn troca_de_fontes_com_gente_assistindo() {
+        use iroh_live::{ConnectOptions, media::{AudioMode, PlayerConfig, SubscriptionExt}};
+        let padrao = |l, a, fps| VideoSource::test_pattern(video::Size::new(l, a), video::FrameRate::new(fps, 1).unwrap()).unwrap();
+        let tom = |hz| Some((AudioSource::tone(hz, audio::Layout::Stereo).unwrap(), None));
+        let mut t = publicar(padrao(1280, 720, 60), None, Qualidade::Media, false).await.unwrap();
+        // The viewer joins a broadcast without sound.
+        let ticket = crate::escolha::parse_codigo(&t.codigo).unwrap();
+        let senha = ticket.path().as_str().rsplit('/').next().unwrap().parse().unwrap();
+        let node = Node::new(ponto().bind().await.unwrap(), LiveLayout::default().config());
+        node.connect_with(ticket.peer(), ConnectOptions::default().with_token(senha)).await.unwrap();
+        let sub = node.subscribe_ticket(&ticket).await.unwrap();
+        let remote = sub.remote_broadcast();
+        remote.catalog_within(Duration::from_secs(10)).await.unwrap();
+        // Decoded, never played.
+        let player = remote.play(PlayerConfig::default().with_audio(AudioMode::Decode)).unwrap();
+        let prazo = Duration::from_secs(15);
+        let mut quadros = player.video_frames();
+        macro_rules! imagem {
+            ($l:expr, $a:expr) => {
+                tokio::time::timeout(prazo, async {
+                    loop {
+                        let q = quadros.next().await.expect("o player fechou");
+                        if (q.size().width, q.size().height) == ($l, $a) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect(concat!("sem imagem ", $l, "x", $a))
+            };
+        }
+        // Sound whose zero crossings say which of the two tones it is.
+        let ouvir = |agudo: bool| {
+            let mut som = player.audio_frames();
+            async move {
+                tokio::time::timeout(prazo, async {
+                    loop {
+                        let q = som.next().await.expect("o player fechou");
+                        let um_canal: Vec<f32> = q.samples.iter().step_by(2).copied().collect();
+                        let cruzou = um_canal.windows(2).filter(|p| (p[0] < 0.0) != (p[1] < 0.0)).count();
+                        let forte = um_canal.iter().any(|s| s.abs() > 0.05);
+                        // 440 Hz crosses 0.02 times a sample, 1760 Hz 0.07.
+                        if forte && (cruzou * 25 > um_canal.len()) == agudo {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("sem o tom, agudo={agudo}"));
+            }
+        };
+        let no_catalogo = |quer: bool| {
+            let catalogo = remote.catalog();
+            async move {
+                tokio::time::timeout(prazo, async {
+                    while catalogo.borrow().as_ref().is_some_and(|c| c.audio.renditions.is_empty()) == quer {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("som no catálogo: {quer} não chegou"));
+            }
+        };
+        imagem!(1280, 720);
+
+        t.trocar(Troca::Video(padrao(640, 480, 60))).await.unwrap();
+        assert_eq!(t.fim_do_video(), None);
+        imagem!(640, 480);
+
+        for _ in 0..2 {
+            t.trocar(Troca::Audio(tom(440.0))).await.unwrap();
+            assert_eq!(t.falha(), None);
+            no_catalogo(true).await;
+            ouvir(false).await;
+            // One sound straight over another, in a track of the same name.
+            t.trocar(Troca::Audio(tom(1760.0))).await.unwrap();
+            ouvir(true).await;
+            assert_eq!(t.falha(), None);
+            t.trocar(Troca::Audio(None)).await.unwrap();
+            assert_eq!(t.falha(), None);
+            no_catalogo(false).await;
+        }
+
+        // A source the ladder cannot be made from: the one on air stays, and is still followed.
+        assert!(t.trocar(Troca::Video(padrao(1280, 720, 30))).await.is_err());
+        assert!(!t.tamanho.is_finished());
+
+        // Longer than the size watch's period, three times: the retired source does not come back.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let no_ar = t.broadcast.video_source().unwrap().format().size;
+        assert_eq!((no_ar.width, no_ar.height), (640, 480));
+        imagem!(640, 480);
+        assert_eq!(t.fim_do_video(), None);
+        drop(player);
+        node.shutdown().await;
         t.parar().await;
     }
 

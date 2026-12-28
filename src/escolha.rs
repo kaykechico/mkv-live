@@ -85,6 +85,15 @@ impl FonteVideo {
         }
     }
 
+    /// What stays the same from one read of the lists to the next: a window's title does not.
+    pub fn chave(&self) -> (std::mem::Discriminant<Self>, &str) {
+        let id = match self {
+            Self::Tela { id, .. } | Self::Janela { id, .. } => id,
+            Self::SeletorTela | Self::SeletorJanela => "",
+        };
+        (std::mem::discriminant(self), id)
+    }
+
     pub fn config(&self) -> VideoConfig {
         let source = match self {
             #[cfg(target_os = "linux")]
@@ -115,6 +124,14 @@ impl FonteAudio {
         }
     }
 
+    pub fn chave(&self) -> (std::mem::Discriminant<Self>, &str) {
+        let id = match self {
+            Self::Programa { id, .. } => id,
+            Self::Sistema | Self::Nenhum => "",
+        };
+        (std::mem::discriminant(self), id)
+    }
+
     pub fn source(&self) -> Option<AudioSource> {
         match self {
             Self::Programa { id, .. } => Some(AudioSource::App(id.clone())),
@@ -132,12 +149,52 @@ pub fn reachar_video(antes: &FonteVideo, novas: &[FonteVideo]) -> Option<usize> 
     })
 }
 
-/// Índice da fonte de áudio de antes na lista nova; se sumiu, o de `Nenhum`.
-pub fn reachar_audio(antes: &FonteAudio, novas: &[FonteAudio]) -> usize {
+fn posicao_audio(antes: &FonteAudio, novas: &[FonteAudio]) -> Option<usize> {
     novas.iter().position(|n| match (antes, n) {
         (FonteAudio::Programa { id: a, .. }, FonteAudio::Programa { id: b, .. }) => a == b,
         _ => antes == n,
-    }).or_else(|| novas.iter().position(|n| *n == FonteAudio::Nenhum)).unwrap_or(0)
+    })
+}
+
+/// Índice da fonte de áudio de antes na lista nova; se sumiu, o de `Nenhum`.
+pub fn reachar_audio(antes: &FonteAudio, novas: &[FonteAudio]) -> usize {
+    posicao_audio(antes, novas).or_else(|| novas.iter().position(|n| *n == FonteAudio::Nenhum)).unwrap_or(0)
+}
+
+/// Index of `fonte` in `lista`, putting it in if the list no longer has it.
+pub fn fixar_video(lista: &mut Vec<FonteVideo>, fonte: FonteVideo) -> usize {
+    reachar_video(&fonte, lista).unwrap_or_else(|| {
+        lista.push(fonte);
+        lista.len() - 1
+    })
+}
+
+pub fn fixar_audio(lista: &mut Vec<FonteAudio>, fonte: FonteAudio) -> usize {
+    posicao_audio(&fonte, lista).unwrap_or_else(|| {
+        // Before "Sistema" and "Nenhum", which stay last.
+        let i = lista.iter().position(|f| !matches!(f, FonteAudio::Programa { .. })).unwrap_or(lista.len());
+        lista.insert(i, fonte);
+        i
+    })
+}
+
+/// A list read behind the person's back, `None` when the listing failed: what was chosen stays chosen, and listed
+/// even once gone.
+pub fn juntar_video(lista: &mut Vec<FonteVideo>, escolhida: &mut Option<usize>, nova: Option<Vec<FonteVideo>>) {
+    let Some(mut nova) = nova.filter(|n| !n.is_empty()) else { return };
+    *escolhida = match escolhida.and_then(|i| lista.get(i)) {
+        Some(antes) => Some(fixar_video(&mut nova, antes.clone())),
+        None => lista.is_empty().then_some(0),
+    };
+    *lista = nova;
+}
+
+/// The same for the sound, which is never dropped: a paused browser leaves the list and is still the choice.
+pub fn juntar_audio(lista: &mut Vec<FonteAudio>, escolhida: &mut usize, nova: Option<Vec<FonteAudio>>) {
+    let Some(mut nova) = nova else { return };
+    let antes = lista.get(*escolhida).cloned().unwrap_or(FonteAudio::Nenhum);
+    *escolhida = fixar_audio(&mut nova, antes);
+    *lista = nova;
 }
 
 /// What `mensagem_erro` says of a window or screen that is gone.
@@ -255,6 +312,34 @@ pub fn parse_codigo(s: &str) -> Result<iroh_live::BroadcastTicket, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A menu's fresh list: what appeared shows up, what was chosen stays, a failed listing says nothing.
+    #[test]
+    fn releitura_do_menu() {
+        let prog = |id: &str| FonteAudio::Programa { id: id.into(), nome: id.into() };
+        let (jogo, nav) = (prog("jogo"), prog("navegador"));
+        let fim = [FonteAudio::Sistema, FonteAudio::Nenhum];
+        let mut audio = [vec![jogo.clone()], fim.to_vec()].concat();
+        let mut a = 0;
+        // The browser started playing and the chosen program stopped.
+        juntar_audio(&mut audio, &mut a, Some([vec![nav.clone()], fim.to_vec()].concat()));
+        assert_eq!(audio, [nav.clone(), jogo.clone(), FonteAudio::Sistema, FonteAudio::Nenhum]);
+        assert_eq!(a, 1);
+        juntar_audio(&mut audio, &mut a, None);
+        assert_eq!((audio.len(), a), (4, 1));
+
+        let tela = |id: &str| FonteVideo::Tela { id: id.into(), nome: id.into() };
+        let mut video = vec![tela("1"), tela("2")];
+        let mut v = Some(1);
+        juntar_video(&mut video, &mut v, None);
+        juntar_video(&mut video, &mut v, Some(vec![]));
+        assert_eq!((video.clone(), v), (vec![tela("1"), tela("2")], Some(1)));
+        juntar_video(&mut video, &mut v, Some(vec![tela("3"), tela("2")]));
+        assert_eq!(v, Some(1));
+        // Gone from the list, it stays chosen: only the full refresh, which says so, takes it away.
+        juntar_video(&mut video, &mut v, Some(vec![tela("3")]));
+        assert_eq!((video, v), (vec![tela("3"), tela("2")], Some(1)));
+    }
 
     #[test]
     fn latencia_baixa() {
